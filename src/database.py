@@ -1,4 +1,4 @@
-"""SQLite veritabanı ve ürün tarihçe takip modülü (Anayasa Bölüm 13)."""
+"""SQLite veritabanı, ürün tarihçesi ve günlük stok düşüşünden gerçek satış takip modülü."""
 
 from __future__ import annotations
 
@@ -20,8 +20,14 @@ def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_type: str) -> None:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type};")
+
+
 def init_db(db_path: Path = DB_PATH) -> None:
-    """Veritabanı tablolarını oluşturur."""
+    """Veritabanı tablolarını oluşturur ve eksik sütunları güvenli şekilde ekler."""
     with get_connection(db_path) as conn:
         conn.executescript(
             """
@@ -54,6 +60,10 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 views INTEGER,
                 num_favorers INTEGER,
                 quantity INTEGER,
+                product_review_count INTEGER,
+                reviews_last_30d INTEGER,
+                est_sales_min INTEGER,
+                est_sales_max INTEGER,
                 tags_json TEXT,
                 created_timestamp INTEGER,
                 original_creation_timestamp INTEGER,
@@ -71,6 +81,9 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 views INTEGER,
                 num_favorers INTEGER,
                 quantity INTEGER,
+                product_review_count INTEGER,
+                reviews_last_30d INTEGER,
+                daily_stock_sales INTEGER,
                 shop_sold_count INTEGER,
                 demand_score REAL,
                 UNIQUE(listing_id, snapshot_date),
@@ -90,6 +103,21 @@ def init_db(db_path: Path = DB_PATH) -> None:
             );
             """
         )
+        # Mevcut veritabanı için güvenli şema yükseltmesi
+        for col, ctype in [
+            ("product_review_count", "INTEGER"),
+            ("reviews_last_30d", "INTEGER"),
+            ("est_sales_min", "INTEGER"),
+            ("est_sales_max", "INTEGER"),
+        ]:
+            _ensure_column(conn, "listings", col, ctype)
+
+        for col, ctype in [
+            ("product_review_count", "INTEGER"),
+            ("reviews_last_30d", "INTEGER"),
+            ("daily_stock_sales", "INTEGER"),
+        ]:
+            _ensure_column(conn, "listing_snapshots", col, ctype)
 
 
 def upsert_shop(conn: sqlite3.Connection, shop: dict[str, Any], now_iso: str) -> None:
@@ -133,8 +161,8 @@ def upsert_listing_and_snapshot(
     run_date: str,
 ) -> dict[str, Any]:
     """
-    Ürünü kaydeder veya günceller; önceki snapshot ile karşılaştırarak
-    yeni keşif olup olmadığını ve favori/görüntülenme/fiyat değişimini döner.
+    Ürünü kaydeder veya günceller; önceki günün snapshot'ı ile karşılaştırarak
+    stok düşüşünden gerçek 24 saatlik satış sayısını, favori ve yorum artışını hesaplar.
     """
     listing_id = item["listing_id"]
     existing = conn.execute(
@@ -144,7 +172,7 @@ def upsert_listing_and_snapshot(
 
     prev_snap = conn.execute(
         """
-        SELECT price_usd, num_favorers, views, shop_sold_count
+        SELECT snapshot_date, price_usd, num_favorers, views, quantity, product_review_count, shop_sold_count
         FROM listing_snapshots
         WHERE listing_id = ? AND snapshot_date < ?
         ORDER BY snapshot_date DESC LIMIT 1
@@ -155,6 +183,26 @@ def upsert_listing_and_snapshot(
     is_new_discovery = existing is None
     tags_json = json.dumps(item.get("tags", []), ensure_ascii=False)
 
+    # Günlük stok (quantity) düşüşünden gerçek satış hesabı
+    daily_stock_sales: int | None = None
+    daily_stock_status = "İlk takip günü"
+    curr_qty = item.get("quantity")
+    if prev_snap is not None and curr_qty is not None and prev_snap["quantity"] is not None:
+        prev_qty = int(prev_snap["quantity"])
+        curr_qty_int = int(curr_qty)
+        if curr_qty_int < prev_qty:
+            diff = prev_qty - curr_qty_int
+            if diff <= 300:
+                daily_stock_sales = diff
+                daily_stock_status = f"{diff} adet"
+            else:
+                daily_stock_status = "Manuel stok değişimi"
+        elif curr_qty_int > prev_qty:
+            daily_stock_status = "Stok yenilendi"
+        else:
+            daily_stock_sales = 0
+            daily_stock_status = "0 adet"
+
     if is_new_discovery:
         conn.execute(
             """
@@ -162,9 +210,10 @@ def upsert_listing_and_snapshot(
                 listing_id, shop_id, category_slug, category_name, search_query,
                 title, description, url, listing_type, price_usd,
                 original_currency, original_price, views, num_favorers, quantity,
+                product_review_count, reviews_last_30d, est_sales_min, est_sales_max,
                 tags_json, created_timestamp, original_creation_timestamp,
                 last_modified_timestamp, first_seen_date, last_seen_date, times_seen
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 listing_id,
@@ -181,7 +230,11 @@ def upsert_listing_and_snapshot(
                 item.get("original_price"),
                 item.get("views"),
                 item.get("num_favorers"),
-                item.get("quantity"),
+                curr_qty,
+                item.get("product_review_count"),
+                item.get("reviews_last_30d"),
+                item.get("est_sales_min"),
+                item.get("est_sales_max"),
                 tags_json,
                 item.get("created_timestamp"),
                 item.get("original_creation_timestamp"),
@@ -204,6 +257,10 @@ def upsert_listing_and_snapshot(
                 views = ?,
                 num_favorers = ?,
                 quantity = ?,
+                product_review_count = COALESCE(?, product_review_count),
+                reviews_last_30d = COALESCE(?, reviews_last_30d),
+                est_sales_min = COALESCE(?, est_sales_min),
+                est_sales_max = COALESCE(?, est_sales_max),
                 tags_json = ?,
                 last_modified_timestamp = ?,
                 last_seen_date = ?,
@@ -220,7 +277,11 @@ def upsert_listing_and_snapshot(
                 item.get("original_price"),
                 item.get("views"),
                 item.get("num_favorers"),
-                item.get("quantity"),
+                curr_qty,
+                item.get("product_review_count"),
+                item.get("reviews_last_30d"),
+                item.get("est_sales_min"),
+                item.get("est_sales_max"),
                 tags_json,
                 item.get("last_modified_timestamp"),
                 run_date,
@@ -232,14 +293,18 @@ def upsert_listing_and_snapshot(
         """
         INSERT INTO listing_snapshots (
             listing_id, snapshot_date, price_usd, views,
-            num_favorers, quantity, shop_sold_count, demand_score
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            num_favorers, quantity, product_review_count, reviews_last_30d,
+            daily_stock_sales, shop_sold_count, demand_score
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(listing_id, snapshot_date) DO UPDATE SET
             price_usd = excluded.price_usd,
             views = excluded.views,
             num_favorers = excluded.num_favorers,
             quantity = excluded.quantity,
-            shop_sold_count = excluded.shop_sold_count,
+            product_review_count = COALESCE(excluded.product_review_count, listing_snapshots.product_review_count),
+            reviews_last_30d = COALESCE(excluded.reviews_last_30d, listing_snapshots.reviews_last_30d),
+            daily_stock_sales = excluded.daily_stock_sales,
+            shop_sold_count = COALESCE(excluded.shop_sold_count, listing_snapshots.shop_sold_count),
             demand_score = excluded.demand_score
         """,
         (
@@ -248,7 +313,10 @@ def upsert_listing_and_snapshot(
             item.get("price_usd"),
             item.get("views"),
             item.get("num_favorers"),
-            item.get("quantity"),
+            curr_qty,
+            item.get("product_review_count"),
+            item.get("reviews_last_30d"),
+            daily_stock_sales,
             item.get("shop_sold_count"),
             item.get("demand_score"),
         ),
@@ -270,6 +338,8 @@ def upsert_listing_and_snapshot(
         "fav_delta": fav_delta,
         "views_delta": views_delta,
         "price_delta": price_delta,
+        "daily_stock_sales": daily_stock_sales,
+        "daily_stock_status": daily_stock_status,
     }
 
 

@@ -1,4 +1,4 @@
-"""Etsy odak kategori tarama, talep puanlama, SEO etiket ve fiyat analizi motoru."""
+"""Etsy odak kategori tarama, ürün yorum/satış tahmini, SEO etiket ve fiyat analizi motoru."""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import statistics
 from typing import Any
-
-TR_TZ = timezone(timedelta(hours=3))
 
 from src.config import TARGET_CATEGORIES
 from src.database import (
@@ -19,6 +17,8 @@ from src.database import (
 )
 from src.etsy_client import EtsyClient, is_in_target_scope, parse_price
 
+TR_TZ = timezone(timedelta(hours=3))
+
 
 def compute_age_days(created_ts: int | None, now_ts: float) -> float:
     if not created_ts or created_ts <= 0:
@@ -27,27 +27,72 @@ def compute_age_days(created_ts: int | None, now_ts: float) -> float:
     return max(diff_days, 1.0)
 
 
+def estimate_product_sales(
+    product_review_count: int | None,
+    shop_sold_count: int | None,
+    num_favorers: int | None,
+) -> tuple[int | None, int | None, str]:
+    """
+    Anayasa Madde 2.3 & 4.2 uyumlu şeffaf satış tahmin modeli:
+    - Etsy dijital ürünlerde ortalama yorum bırakma oranı ~%8 - %14 (her ~7-12 satışta 1 yorum).
+    - Mağaza toplam satışı biliniyorsa tahmin hiçbir zaman mağaza toplam satışını aşamaz.
+    - Ürün yorumu 0 ise yüksek balon satış uydurulmaz.
+    """
+    if product_review_count is None:
+        return None, None, "Veri bulunamadı"
+
+    if shop_sold_count is not None and shop_sold_count == 0:
+        return 0, 0, "0 (Yeni mağaza)"
+
+    if product_review_count == 0:
+        favs = int(num_favorers or 0)
+        if favs >= 15:
+            hi = 8 if (shop_sold_count is None or shop_sold_count >= 8) else shop_sold_count
+            return 0, hi, f"~0 – {hi} (Yorumsuz)"
+        return 0, 3 if (shop_sold_count is None or shop_sold_count >= 3) else shop_sold_count, "0 – 3 (Yorumsuz)"
+
+    est_min = max(product_review_count, int(round(product_review_count * 7.5)))
+    est_max = max(est_min, int(round(product_review_count * 12.5)))
+
+    if shop_sold_count is not None and shop_sold_count > 0:
+        est_max = min(est_max, shop_sold_count)
+        est_min = min(est_min, est_max)
+        est_min = max(product_review_count, est_min)
+
+    if est_min == est_max:
+        return est_min, est_max, f"~{est_min:,}"
+    return est_min, est_max, f"~{est_min:,} – {est_max:,}"
+
+
 def compute_demand_metrics(item: dict[str, Any], now_ts: float) -> dict[str, Any]:
     """
-    Gerçek API sinyallerinden (favori, görüntülenme, ilan yaşı, mağaza satışı)
-    şeffaf talep hızı ve 100 üzerinden analitik fırsat göstergesi üretir.
-    (Anayasa Bölüm 2.3 & 6.1: Tahmin değil, mevcut sinyallerin analitik skorudur.)
+    Gerçek API sinyallerinden (ürün yorumu, son 30 gün yorumu, favori hızı, görüntülenme)
+    100 üzerinden satılabilirlik skoru hesaplar. Balon favorileri gerçek satıştan ayırır.
     """
     orig_ts = item.get("original_creation_timestamp") or item.get("created_timestamp")
     age_days = compute_age_days(orig_ts, now_ts)
     favs = int(item.get("num_favorers") or 0)
     views = int(item.get("views") or 0)
+    rev_total = item.get("product_review_count")
+    rev_30d = item.get("reviews_last_30d")
 
     favs_per_30d = round((favs / age_days) * 30.0, 2)
     views_per_30d = round((views / age_days) * 30.0, 2)
     fav_rate_pct = round((favs / views) * 100.0, 2) if views >= 10 else None
 
-    # Talep sinyali skoru (0 - 100 arası analitik gösterge)
-    # Hem toplam favori hacmini hem de aylık favori toplama hızını ödüllendirir
-    vol_points = min(45.0, (favs ** 0.5) * 4.5)
-    vel_points = min(40.0, (favs_per_30d ** 0.5) * 6.5)
-    view_points = min(15.0, (views_per_30d ** 0.5) * 0.9)
-    demand_score = round(min(100.0, vol_points + vel_points + view_points), 1)
+    if rev_total is not None:
+        # Yorum verisi zenginleştirilmiş ilanlarda gerçek satış kanıtı ağırlıklıdır
+        rev_points = min(35.0, (rev_total ** 0.5) * 5.2)
+        hot_rev_points = min(25.0, (int(rev_30d or 0) ** 0.5) * 9.0)
+        fav_vel_points = min(25.0, (favs_per_30d ** 0.5) * 3.8)
+        fav_vol_points = min(15.0, (favs ** 0.5) * 1.2)
+        demand_score = round(min(100.0, rev_points + hot_rev_points + fav_vel_points + fav_vol_points), 1)
+    else:
+        # Ön eleme puanı (henüz yorum detayı çekilmemiş adaylar için)
+        vol_points = min(40.0, (favs ** 0.5) * 4.0)
+        vel_points = min(35.0, (favs_per_30d ** 0.5) * 5.5)
+        view_points = min(15.0, (views_per_30d ** 0.5) * 0.8)
+        demand_score = round(min(90.0, vol_points + vel_points + view_points), 1)
 
     return {
         "age_days": round(age_days, 1),
@@ -80,7 +125,6 @@ def summarize_prices(prices: list[float]) -> dict[str, Any]:
     q3 = clean[min(n - 1, int(n * 0.75))]
     mean_val = round(statistics.mean(clean), 2)
 
-    # 3 kademeli satış fiyatı önerisi (USD)
     econ = round(max(2.99, q1 * 0.95), 2)
     std = round(med, 2)
     prem = round(max(med * 1.45, q3 * 1.15), 2)
@@ -105,19 +149,7 @@ def evaluate_category_opportunity(
     price_stats: dict[str, Any],
     top_tags: list[tuple[str, int]],
 ) -> dict[str, Any]:
-    """
-    Anayasa Bölüm 6.1 ve Bölüm 16:
-    100 üzerinden ağırlıklı puanlama ve Karar Destek etiketi üretir.
-    Ağırlıklar:
-    - Talep ve satılabilirlik göstergeleri: 30
-    - Rekabet avantajı: 15
-    - Farklılaşma potansiyeli: 15
-    - Fiyat potansiyeli ve algılanan değer: 10
-    - SEO potansiyeli: 10
-    - Üretim kolaylığı: 10
-    - Tekrar satılabilirlik / paketlenebilirlik: 5
-    - Güncelleme ve destek kolaylığı: 5
-    """
+    """Anayasa Bölüm 6.1 ve Bölüm 16: 100 üzerinden ağırlıklı puanlama ve Karar Destek etiketi."""
     if len(items) < 5:
         return {
             "category_name": cat_name,
@@ -137,13 +169,9 @@ def evaluate_category_opportunity(
     young_winners = [x for x in items if x["age_days"] <= 60 and (x.get("num_favorers") or 0) >= 3]
     median_price = price_stats.get("median") or 5.0
 
-    # 1) Talep ve satılabilirlik (0-30)
     s_demand = round(min(30.0, (avg_top_demand / 100.0) * 26.0 + min(4.0, len(young_winners) * 0.8)), 1)
-
-    # 2) Rekabet avantajı (0-15): Genç ilanların (<=60 gün) favori alabilme başarısı yeni satıcıya alan olduğunu gösterir
     s_comp = round(min(15.0, 6.5 + min(8.5, len(young_winners) * 1.4)), 1)
 
-    # 3) Farklılaşma potansiyeli (0-15): Bundle/otomasyon/dashboard/rehber birleştirme imkânı
     diff_base = {
         "excel_sheets": 13.0,
         "ai_skills_agents": 13.5,
@@ -153,14 +181,9 @@ def evaluate_category_opportunity(
     }.get(cat_slug, 11.5)
     s_diff = round(diff_base, 1)
 
-    # 4) Fiyat potansiyeli ve algılanan değer (0-10)
     s_price = round(min(10.0, max(3.5, (median_price / 18.0) * 8.5)), 1)
+    s_seo = round(min(10.0, 5.0 + min(5.0, len(top_tags) / 12.0)), 1)
 
-    # 5) SEO potansiyeli (0-10): Zengin uzun kuyruklu etiket çeşitliliği
-    unique_tag_count = len(top_tags)
-    s_seo = round(min(10.0, 5.0 + min(5.0, unique_tag_count / 12.0)), 1)
-
-    # 6) Üretim kolaylığı (0-10)
     prod_ease = {
         "prompt_packs": 9.0,
         "pdf_guides_workbooks": 8.5,
@@ -169,10 +192,7 @@ def evaluate_category_opportunity(
         "ai_skills_agents": 7.5,
     }.get(cat_slug, 8.0)
 
-    # 7) Tekrar satılabilirlik / paketlenebilirlik (0-5)
     s_resell = 4.8
-
-    # 8) Güncelleme ve destek kolaylığı (0-5)
     s_support = 4.2 if cat_slug not in {"ai_skills_agents"} else 3.6
 
     total_score = round(
@@ -187,10 +207,9 @@ def evaluate_category_opportunity(
     else:
         decision = "DÜŞÜK POTANSİYEL"
 
-    confidence = "Yüksek (Resmî Etsy API v3 — " + f"{len(items)} doğrulanmış ilan)" if len(items) >= 15 else f"Orta ({len(items)} ilan)"
-
-    # Kategoriye özgü somut, farklılaştırılmış ürün fikri şablonu
+    confidence = f"Yüksek (Resmî Etsy API v3 — {len(items)} doğrulanmış ilan)" if len(items) >= 15 else f"Orta ({len(items)} ilan)"
     tag_hint = ", ".join(t for t, _ in top_tags[:4]) if top_tags else "niş iş şablonu"
+
     idea_templates = {
         "excel_sheets": (
             "Çift Uyumlu (Excel + Google Sheets) Otomatik İş/Finans Dashboard Paketi",
@@ -248,8 +267,9 @@ def run_market_research(
     shop_enrich_top_n: int = 40,
 ) -> dict[str, Any]:
     """
-    Odak kategorilerde Etsy API v3 taraması yapar, veritabanına işler ve
-    Word rapor motoru için tüm doğrulanmış bulguları döner.
+    Odak kategorilerde Etsy API v3 taraması yapar, öne çıkan ürünlerin
+    mağaza satışlarını + ürün bazlı yorum/son 30 gün sıcak satış sinyallerini çeker,
+    veritabanına işler ve Word rapor motoru için tüm doğrulanmış bulguları döner.
     """
     init_db()
     client = EtsyClient()
@@ -277,7 +297,6 @@ def run_market_research(
             cat_market_totals = []
 
             for q in cat["queries"]:
-                # 1) Popüler / yüksek alaka düzeyli ürünler
                 res_score = client.search_active_listings(
                     keywords=q,
                     limit=per_query_score_limit,
@@ -287,7 +306,6 @@ def run_market_research(
                 if res_score.get("count") is not None:
                     cat_market_totals.append(int(res_score["count"]))
 
-                # 2) Yeni eklenen dijital ürünler
                 res_new = client.search_active_listings(
                     keywords=q,
                     limit=per_query_new_limit,
@@ -304,16 +322,15 @@ def run_market_research(
 
                     orig_price, orig_curr = parse_price(raw.get("price"))
                     price_usd = client.to_usd(orig_price, orig_curr)
-                    metrics = compute_demand_metrics(raw, now_ts)
 
                     orig_ts = raw.get("original_creation_timestamp") or raw.get("created_timestamp")
                     created_date_str = (
-                        datetime.fromtimestamp(orig_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                        datetime.fromtimestamp(orig_ts, tz=TR_TZ).strftime("%Y-%m-%d")
                         if orig_ts
                         else "Veri bulunamadı"
                     )
 
-                    seen_in_run[lid] = {
+                    base_item = {
                         "listing_id": lid,
                         "shop_id": raw.get("shop_id"),
                         "category_slug": cat_slug,
@@ -334,35 +351,45 @@ def run_market_research(
                         "original_creation_timestamp": orig_ts,
                         "created_date_str": created_date_str,
                         "last_modified_timestamp": raw.get("last_modified_timestamp"),
-                        **metrics,
+                        "product_review_count": None,
+                        "reviews_last_30d": None,
+                        "low_rating_samples": [],
                     }
+                    base_item.update(compute_demand_metrics(base_item, now_ts))
+                    seen_in_run[lid] = base_item
 
             total_api_results_map[cat_slug] = max(cat_market_totals) if cat_market_totals else 0
 
         all_items = list(seen_in_run.values())
 
-        # Öne çıkan ürünlerin mağaza bilgilerini (toplam mağaza satışı, puanı, adı) zenginleştir
-        top_for_shops = sorted(
+        # Öne çıkan popüler adayları ve son 14 gündeki yeni ürünleri seç
+        top_candidates = sorted(
             all_items,
             key=lambda x: (x["demand_score"], -(x["age_days"])),
             reverse=True,
         )[:shop_enrich_top_n]
-        newest_for_shops = sorted(
+        newest_candidates = sorted(
             [x for x in all_items if x["age_days"] <= 14],
             key=lambda x: ((x.get("num_favorers") or 0) * 5 + (x.get("views") or 0)),
             reverse=True,
         )[:20]
 
-        shop_ids_to_fetch = {
-            x["shop_id"] for x in (top_for_shops + newest_for_shops) if x.get("shop_id")
-        }
+        enrich_listings_map = {x["listing_id"]: x for x in (top_candidates + newest_candidates)}
+
+        # 1) Mağaza verilerini çek (shop_sold_count vb.)
+        shop_ids_to_fetch = {x["shop_id"] for x in enrich_listings_map.values() if x.get("shop_id")}
         shop_cache: dict[int, dict[str, Any]] = {}
         for sid in shop_ids_to_fetch:
             s_data = client.get_shop(sid)
             if s_data:
                 shop_cache[sid] = s_data
 
-        # Veritabanına kaydet ve geçmiş karşılaştırmasını al
+        # 2) Ürün bazlı yorum ve son 30 gün sıcak satış sinyallerini çek
+        for lid, target_item in enrich_listings_map.items():
+            rev_stats = client.get_listing_review_stats(lid, now_ts)
+            target_item.update(rev_stats)
+
+        # 3) Satış tahminlerini, güncellenmiş talep skorlarını ve veritabanı snapshot farklarını işle
         new_discoveries_count = 0
         now_iso = utc_now_iso()
         with get_connection() as conn:
@@ -378,6 +405,18 @@ def run_market_research(
                 item["shop_review_count"] = s_info.get("review_count") if s_info else None
                 item["shop_review_average"] = s_info.get("review_average") if s_info else None
                 item["shop_country"] = s_info.get("shop_location_country_iso") if s_info else None
+
+                est_min, est_max, est_label = estimate_product_sales(
+                    item.get("product_review_count"),
+                    item.get("shop_sold_count"),
+                    item.get("num_favorers"),
+                )
+                item["est_sales_min"] = est_min
+                item["est_sales_max"] = est_max
+                item["est_sales_label"] = est_label
+
+                # Yorum zenginleştirmesi sonrası talep skorunu güncelle
+                item.update(compute_demand_metrics(item, now_ts))
 
                 diff_info = upsert_listing_and_snapshot(conn, item, run_date)
                 item.update(diff_info)
@@ -400,7 +439,6 @@ def run_market_research(
             prices = [x["price_usd"] for x in c_items if x.get("price_usd") is not None]
             p_stats = summarize_prices(prices)
 
-            # Yüksek talep gören ürünlerin etiketlerini ağırlıklı say
             tag_counter: Counter[str] = Counter()
             sorted_c = sorted(c_items, key=lambda x: x["demand_score"], reverse=True)
             for idx, it in enumerate(sorted_c[:35]):
@@ -435,21 +473,28 @@ def run_market_research(
 
         opportunities.sort(key=lambda x: x["total_score"], reverse=True)
 
-        # Yeni eklenen dikkat çekici ürünler (Son 14 günde açılmış, ilgi görenler)
-        recent_listings = [x for x in all_items if x["age_days"] <= 14]
+        # Tablo B: Son 14 günde açılan dikkat çekici ürünler (yorum zenginleştirilmiş olanlar önde)
+        recent_listings = [x for x in all_items if x["age_days"] <= 14 and x["listing_id"] in enrich_listings_map]
         recent_listings.sort(
-            key=lambda x: ((x.get("num_favorers") or 0) * 10 + (x.get("views") or 0), -x["age_days"]),
+            key=lambda x: (
+                (x.get("product_review_count") or 0) * 25 + (x.get("num_favorers") or 0) * 10 + (x.get("views") or 0),
+                -x["age_days"],
+            ),
             reverse=True,
         )
 
-        # En güçlü talep sinyali veren popüler/trend ürünler
+        # Tablo C: Gerçek satış kanıtı ve talep hızı en yüksek ürünler
         trending_listings = sorted(
-            all_items,
-            key=lambda x: (x["demand_score"], x.get("favs_per_30d") or 0),
+            [x for x in all_items if x["listing_id"] in enrich_listings_map],
+            key=lambda x: (
+                x["demand_score"],
+                x.get("reviews_last_30d") or 0,
+                x.get("product_review_count") or 0,
+            ),
             reverse=True,
         )
 
-        result_payload = {
+        return {
             "run_id": run_id,
             "run_date": run_date,
             "generated_at_utc": utc_now_iso(),
@@ -457,13 +502,13 @@ def run_market_research(
             "scanned_total": len(all_items),
             "new_discoveries_count": new_discoveries_count,
             "shops_enriched_count": len(shop_cache),
+            "reviews_enriched_count": len(enrich_listings_map),
             "category_summaries": category_summaries,
             "recent_listings": recent_listings[:15],
             "trending_listings": trending_listings[:20],
             "opportunities": opportunities,
             "seo_tag_clusters": seo_tag_clusters,
         }
-        return result_payload
 
     except Exception as exc:
         with get_connection() as conn:

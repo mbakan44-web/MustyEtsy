@@ -127,6 +127,38 @@ class EtsyClient:
         except EtsyAPIError:
             return []
 
+    def get_listing_review_stats(self, listing_id: int, now_ts: float) -> dict[str, Any]:
+        """
+        Ürünün kendisine ait gerçek toplam yorum sayısını, son 30 gündeki sıcak yorum adedini
+        ve varsa düşük puanlı (1-3 yıldız) müşteri şikayet örneklerini getirir.
+        """
+        try:
+            data = self._get(f"/listings/{listing_id}/reviews", params={"limit": 100})
+            total_count = int(data.get("count") or 0)
+            results = data.get("results") or []
+            cutoff_30d = now_ts - (30.0 * 86400.0)
+            last_30d = 0
+            low_reviews: list[str] = []
+            for r in results:
+                ts = r.get("created_timestamp") or r.get("create_timestamp") or 0
+                if ts and float(ts) >= cutoff_30d:
+                    last_30d += 1
+                rating = r.get("rating")
+                txt = (r.get("review") or "").strip()
+                if rating is not None and int(rating) <= 3 and txt and len(low_reviews) < 3:
+                    low_reviews.append(f"({rating}★) {txt[:160]}")
+            return {
+                "product_review_count": total_count,
+                "reviews_last_30d": last_30d,
+                "low_rating_samples": low_reviews,
+            }
+        except EtsyAPIError:
+            return {
+                "product_review_count": None,
+                "reviews_last_30d": None,
+                "low_rating_samples": [],
+            }
+
 
 def is_in_target_scope(raw_listing: dict[str, Any]) -> bool:
     """
