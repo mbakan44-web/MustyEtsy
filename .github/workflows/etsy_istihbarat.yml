@@ -1,0 +1,45 @@
+name: Etsy Dijital Urun Istihbarat Botu (Her Aksam 21:00 TR)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Turkiye Saati (UTC+3) ile 21:05 -> UTC 18:05
+    # :00 yerine :05 kullanimi GitHub Actions kuyruk tikanikligini onler.
+    - cron: '5 18 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: etsy-daily-intelligence
+  cancel-in-progress: false
+
+jobs:
+  daily-etsy-research:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu Cek
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 Kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Kutuphaneleri Yukle
+        run: pip install -r requirements.txt
+
+      - name: Gunluk Etsy Pazar Arastirmasini Calistir ve Word Raporu Uret
+        env:
+          ETSY_KEYSTRING: ${{ secrets.ETSY_KEYSTRING }}
+          ETSY_SHARED_SECRET: ${{ secrets.ETSY_SHARED_SECRET }}
+        run: |
+          python main.py
+
+      - name: Yeni Word Raporunu ve Veritabanini Depoya Kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add raporlar/*.docx
+          [ -f "data/etsy_istihbarat.db" ] && git add data/etsy_istihbarat.db || true
+          git diff --staged --quiet || (git commit -m "Gunluk Etsy Pazar Istihbarat Raporu ve DB guncellemesi" && git pull --rebase -X theirs && git push)
